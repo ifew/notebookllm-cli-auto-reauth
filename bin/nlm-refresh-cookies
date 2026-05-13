@@ -1,0 +1,53 @@
+#!__VENV_PYTHON__
+"""Refresh nlm cookies via headless Chrome (uv-tool venv python).
+
+Calls `run_headless_auth()` directly so it works in non-interactive cron
+contexts (no DISPLAY needed) and writes rotated cookies back to auth.json.
+
+The shebang and site-packages path are filled in by the installer
+(`install.sh`) to match the local `uv tool install notebooklm-mcp-cli` venv.
+
+Exit codes:
+  0  success — fresh cookies extracted and saved
+  1  no saved Chrome profile / Google not logged in headlessly
+  2  unexpected error
+"""
+
+import sys
+import traceback
+
+NLM_SITE_PACKAGES = "__NLM_SITE_PACKAGES__"
+if NLM_SITE_PACKAGES and NLM_SITE_PACKAGES not in sys.path:
+    sys.path.insert(0, NLM_SITE_PACKAGES)
+
+
+def main() -> int:
+    try:
+        from notebooklm_tools.utils.cdp import run_headless_auth
+    except Exception:
+        traceback.print_exc()
+        return 2
+
+    try:
+        tokens = run_headless_auth(timeout=60)
+    except Exception:
+        traceback.print_exc()
+        return 2
+
+    if not tokens:
+        print(
+            "run_headless_auth returned None "
+            "(no saved Chrome login or extraction failed)"
+        )
+        return 1
+
+    cookie_count = len(getattr(tokens, "cookies", {}) or {})
+    print(
+        f"ok: extracted {cookie_count} cookies, "
+        f"csrf={'yes' if tokens.csrf_token else 'no'}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

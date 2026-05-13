@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Keep the nlm (NotebookLM CLI) auth session warm.
+#
+# Strategy:
+#   1. `nlm login --check` makes an API call. The patched nlm client captures
+#      rotated Set-Cookie values from the response and writes them to disk
+#      (auth.json + profile cookies.json), so the session lifetime is
+#      continuously extended without browser interaction.
+#   2. If --check fails, fall back to a Python helper that drives headless
+#      Chrome to extract a fresh cookie set (only works if the user-data-dir
+#      has a saved Google login that decrypts on this machine — see README).
+#
+# Designed for cron. Idempotent. Logs one line per run.
+
+set -u
+
+LOG_DIR="${HOME}/.notebooklm-mcp-cli"
+LOG_FILE="${LOG_DIR}/keepalive.log"
+NLM_BIN="${NLM_BIN:-$(command -v nlm)}"
+REFRESH_BIN="${REFRESH_BIN:-$(command -v nlm-refresh-cookies)}"
+
+mkdir -p "${LOG_DIR}"
+
+ts() { date '+%Y-%m-%dT%H:%M:%S%z'; }
+log() { printf '%s %s\n' "$(ts)" "$*" >> "${LOG_FILE}"; }
+
+if [ -z "${NLM_BIN}" ] || [ ! -x "${NLM_BIN}" ]; then
+    log "fatal: nlm binary not found (PATH=${PATH})"
+    exit 127
+fi
+
+# --- Step 1: validate + persist rotated cookies via patched client -----------
+check_out="$("${NLM_BIN}" login --check 2>&1)"
+check_rc=$?
+
+if [ "${check_rc}" -eq 0 ]; then
+    log "check ok :: $(echo "${check_out}" | tr '\n' ' ' | sed 's/  */ /g')"
+    exit 0
+fi
+
+log "check failed (rc=${check_rc}) :: $(echo "${check_out}" | tr '\n' ' ' | head -c 400)"
+
+# --- Step 2: headless re-auth via saved Chrome profile -----------------------
+if [ -n "${REFRESH_BIN}" ] && [ -x "${REFRESH_BIN}" ]; then
+    relogin_out="$(timeout 120 "${REFRESH_BIN}" 2>&1)"
+    relogin_rc=$?
+    if [ "${relogin_rc}" -eq 0 ]; then
+        log "relogin ok"
+        exit 0
+    fi
+    log "relogin failed (rc=${relogin_rc}) :: $(echo "${relogin_out}" | tr '\n' ' ' | head -c 400)"
+    exit "${relogin_rc}"
+fi
+
+log "relogin skipped: nlm-refresh-cookies helper not on PATH"
+exit "${check_rc}"

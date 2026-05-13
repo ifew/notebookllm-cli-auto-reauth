@@ -1,0 +1,149 @@
+#!__VENV_PYTHON__
+"""Rotate Google session cookies for nlm without using Chrome.
+
+How it works:
+  1. Load cookies from ~/.notebooklm-mcp-cli/auth.json
+  2. Send authenticated HTTP requests to Google endpoints that rotate cookies
+     on response (the same way Chrome triggers SIDCC rotation in the background)
+  3. Capture rotated cookies from Set-Cookie headers via httpx CookieJar
+  4. Persist rotated values back to auth.json and the profile
+
+Run hourly to keep the session warm. As long as SID/__Secure-*PSID stay valid
+(weeks-to-months given regular use), this avoids browser-based re-auth.
+
+If Google rejects the cookies (session truly expired), the script exits
+non-zero so the keepalive log surfaces the failure.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import time
+from pathlib import Path
+
+import httpx
+
+NLM_DIR = Path.home() / ".notebooklm-mcp-cli"
+AUTH_FILE = NLM_DIR / "auth.json"
+PROFILE_COOKIES = NLM_DIR / "profiles" / "default" / "cookies.json"
+PROFILE_METADATA = NLM_DIR / "profiles" / "default" / "metadata.json"
+
+# Endpoints to hit in sequence. ListAccounts is what Chromium calls for
+# background session checks; notebooklm.google.com/ confirms the NotebookLM
+# session and tends to rotate SIDCC variants tied to that origin.
+ROTATION_URLS = [
+    "https://accounts.google.com/ListAccounts?gpsia=1&source=ChromiumBrowser&json=standard&listPages=0",
+    "https://notebooklm.google.com/",
+]
+
+UA = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+)
+
+
+def build_jar(cookies: dict[str, str]) -> httpx.Cookies:
+    jar = httpx.Cookies()
+    for name, value in cookies.items():
+        # All NotebookLM/Google session cookies live under .google.com.
+        # Using a broader domain lets httpx send them to both
+        # accounts.google.com and notebooklm.google.com.
+        jar.set(name, value, domain=".google.com", path="/")
+    return jar
+
+
+def main() -> int:
+    if not AUTH_FILE.exists():
+        print(f"auth.json missing at {AUTH_FILE}", file=sys.stderr)
+        return 2
+
+    data = json.loads(AUTH_FILE.read_text())
+    original: dict[str, str] = dict(data.get("cookies") or {})
+    if not original:
+        print("no cookies in auth.json", file=sys.stderr)
+        return 2
+
+    jar = build_jar(original)
+    headers = {
+        "User-Agent": UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+
+    statuses: list[str] = []
+    rejected = False
+    with httpx.Client(
+        cookies=jar,
+        follow_redirects=True,
+        timeout=30.0,
+        headers=headers,
+        http2=False,
+    ) as client:
+        for url in ROTATION_URLS:
+            try:
+                r = client.get(url)
+            except httpx.HTTPError as e:
+                statuses.append(f"{url} ERROR {e.__class__.__name__}: {e}")
+                continue
+
+            final = str(r.url)
+            statuses.append(f"{url} -> {r.status_code} (final={final})")
+            # If the redirect chain ends on accounts.google.com/signin*,
+            # the session is dead — no point persisting whatever cookies
+            # Google handed us; they'd be unauthenticated.
+            if "accounts.google.com" in final and (
+                "signin" in final or "ServiceLogin" in final
+            ):
+                rejected = True
+
+    # Extract rotated values from the jar — extract_cookies populates it
+    # from each Set-Cookie header along the redirect chain.
+    updated = dict(original)
+    rotated: list[str] = []
+    new_keys: list[str] = []
+    for c in jar.jar:
+        if c.name in original:
+            if original[c.name] != c.value:
+                updated[c.name] = c.value
+                rotated.append(c.name)
+        else:
+            updated[c.name] = c.value
+            new_keys.append(c.name)
+
+    print(" | ".join(statuses))
+    print(f"rotated={len(rotated)} new={len(new_keys)} rejected={rejected}")
+    if rotated:
+        print("  rotated keys:", ", ".join(sorted(rotated)))
+
+    if rejected:
+        # Don't persist — cookies are unauthenticated.
+        return 1
+
+    if not rotated and not new_keys:
+        # Successful request but Google didn't rotate anything this round.
+        # That's fine — still bump extracted_at so consumers see liveness.
+        data["extracted_at"] = time.time()
+        AUTH_FILE.write_text(json.dumps(data, indent=2))
+        return 0
+
+    data["cookies"] = updated
+    data["extracted_at"] = time.time()
+    AUTH_FILE.write_text(json.dumps(data, indent=2))
+
+    # Sync to profile so load_cached_tokens() reads the same values.
+    if PROFILE_COOKIES.exists():
+        PROFILE_COOKIES.write_text(json.dumps(updated, indent=2))
+    if PROFILE_METADATA.exists():
+        try:
+            md = json.loads(PROFILE_METADATA.read_text())
+            md["last_validated"] = time.strftime("%Y-%m-%dT%H:%M:%S.%f")
+            PROFILE_METADATA.write_text(json.dumps(md, indent=2))
+        except Exception:
+            pass
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
